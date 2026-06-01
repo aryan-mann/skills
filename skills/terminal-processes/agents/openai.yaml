@@ -1,4 +1,0 @@
-interface:
-  display_name: "Terminal Processes"
-  short_description: "Use terminals for long-running and interactive processes"
-  default_prompt: "Use $terminal-processes when running long-running commands, dev servers, or interactive terminal workflows."

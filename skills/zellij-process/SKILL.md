@@ -1,9 +1,9 @@
 ---
-name: terminal-processes
-description: Read this skill anytime an agent needs to run commands for long-running terminal processes, especially commands expected to take more than 5 minutes, dev servers, interactive work where the user might need to jump in such as password prompts, or interactive CLIs.
+name: zellij-process
+description: Read this skill anytime an agent needs to run long-running terminal processes with Zellij, especially commands expected to take more than 5 minutes, dev servers, interactive work where the user might need to jump in such as password prompts, or interactive CLIs.
 ---
 
-# Terminal Processes
+# Zellij Process
 
 Use Zellij as the terminal control plane for commands that are long-running, interactive, or likely to need user intervention.
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Zellij Process"
+  short_description: "Use Zellij for long-running processes"
+  default_prompt: "Use $zellij-process when running long-running commands, dev servers, or interactive terminal workflows."
