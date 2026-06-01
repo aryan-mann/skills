@@ -1,0 +1,569 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "cyclopts>=4.14.0",
+# ]
+# ///
+"""Manage repo-backed Agent Skills installed as symlinks."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated
+
+from cyclopts import App, Parameter
+
+
+app = App(help="Manage personal skills from this repository.")
+RepoOption = Annotated[Path | None, Parameter(help="Repository root. Defaults to the repo containing this script.")]
+TargetOption = Annotated[
+    Path | None,
+    Parameter(help="Install target. Defaults to $AGENTS_SKILLS_DIR or ~/.agents/skills."),
+]
+
+
+@dataclass(frozen=True)
+class SkillRepo:
+    """Resolved paths for a personal skill repository and install target.
+
+    Attributes:
+        root: Repository root that contains the skills directory.
+        source_dir: Directory containing installable skill folders.
+        target_dir: Personal Agent Skills directory where symlinks are installed.
+    """
+
+    root: Path
+    source_dir: Path
+    target_dir: Path
+
+
+@app.command(name="where")
+def where_command(repo: RepoOption = None, target: TargetOption = None) -> None:
+    """Print resolved repo and target paths.
+
+    Args:
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    print_paths(resolve_repo(repo, target))
+
+
+@app.command(name="list")
+def list_command(repo: RepoOption = None, target: TargetOption = None) -> None:
+    """List repo skills and install state.
+
+    Args:
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    raise SystemExit(list_skills(resolve_repo(repo, target)))
+
+
+@app.command(name="update")
+def update_command(repo: RepoOption = None, target: TargetOption = None) -> None:
+    """Update the repository with git pull --ff-only.
+
+    Args:
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    raise SystemExit(update_repo(resolve_repo(repo, target)))
+
+
+@app.command(name="add")
+def add_command(
+    name: str,
+    description: Annotated[str | None, Parameter(help="Skill description for SKILL.md frontmatter.")] = None,
+    force: Annotated[bool, Parameter(help="Replace an existing empty skill folder.")] = False,
+    repo: RepoOption = None,
+    target: TargetOption = None,
+) -> None:
+    """Create a new skill folder in the repository.
+
+    Args:
+        name: New skill name in lowercase kebab-case.
+        description: Optional SKILL.md frontmatter description.
+        force: Whether to replace an existing empty skill folder.
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    raise SystemExit(add_repo_skill(resolve_repo(repo, target), name, description, force=force))
+
+
+@app.command(name="remove")
+def remove_command(
+    names: tuple[str, ...],
+    force: Annotated[bool, Parameter(help="Required to delete skill folders.")] = False,
+    repo: RepoOption = None,
+    target: TargetOption = None,
+) -> None:
+    """Remove skills from the repository.
+
+    Args:
+        names: Repo skill names to remove.
+        force: Whether to delete skill folders.
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    raise SystemExit(remove_repo_skills(resolve_repo(repo, target), list(names), force=force))
+
+
+@app.command(name="install")
+def install_command(
+    names: tuple[str, ...],
+    force: Annotated[bool, Parameter(help="Replace existing targets.")] = False,
+    repo: RepoOption = None,
+    target: TargetOption = None,
+) -> None:
+    """Install skills as symlinks.
+
+    Args:
+        names: Skill names to install.
+        force: Whether to replace existing targets.
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    raise SystemExit(install_skills(resolve_repo(repo, target), list(names), force=force))
+
+
+@app.command(name="uninstall")
+def uninstall_command(
+    names: tuple[str, ...],
+    force: Annotated[bool, Parameter(help="Remove non-symlink targets too.")] = False,
+    repo: RepoOption = None,
+    target: TargetOption = None,
+) -> None:
+    """Uninstall repo-managed skills.
+
+    Args:
+        names: Skill names to uninstall.
+        force: Whether to remove non-symlink targets too.
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    raise SystemExit(uninstall_skills(resolve_repo(repo, target), list(names), force=force))
+
+
+@app.command(name="sync")
+def sync_command(
+    names: tuple[str, ...] = (),
+    force: Annotated[bool, Parameter(help="Replace conflicting targets.")] = False,
+    repo: RepoOption = None,
+    target: TargetOption = None,
+) -> None:
+    """Match installed repo skills to the provided names.
+
+    Args:
+        names: Repo skill names that should remain installed.
+        force: Whether to replace conflicting targets.
+        repo: Optional repository root supplied on the command line.
+        target: Optional personal skills target supplied on the command line.
+    """
+
+    raise SystemExit(sync_skills(resolve_repo(repo, target), list(names), force=force))
+
+
+def resolve_repo(repo_arg: Path | None, target_arg: Path | None) -> SkillRepo:
+    """Resolve repository paths from arguments and environment.
+
+    Args:
+        repo_arg: Optional repository root supplied on the command line.
+        target_arg: Optional personal skills target supplied on the command line.
+
+    Raises:
+        SystemExit: If the repository does not contain a skills directory.
+    """
+
+    root = repo_arg.expanduser().resolve() if repo_arg else find_repo_root(Path(__file__).resolve())
+    source_dir = root / "skills"
+    if not source_dir.is_dir():
+        raise SystemExit(f"Missing skills directory: {source_dir}")
+
+    target = target_arg or Path(os.environ.get("AGENTS_SKILLS_DIR", "~/.agents/skills"))
+    return SkillRepo(root=root, source_dir=source_dir, target_dir=target.expanduser())
+
+
+def find_repo_root(start: Path) -> Path:
+    """Find the nearest ancestor that looks like the personal skills repository.
+
+    Args:
+        start: File or directory path inside the repository.
+
+    Raises:
+        SystemExit: If no repository root can be found.
+    """
+
+    current = start if start.is_dir() else start.parent
+    for path in [current, *current.parents]:
+        if (path / "skills").is_dir() and (path / ".git").exists():
+            return path
+    raise SystemExit("Could not find skills repository root.")
+
+
+def print_paths(repo: SkillRepo) -> None:
+    """Print the resolved repository and target paths.
+
+    Args:
+        repo: Resolved skill repository paths.
+    """
+
+    resolved_target = repo.target_dir.resolve() if repo.target_dir.exists() else "(missing)"
+    print(f"repo: {repo.root}")
+    print(f"source: {repo.source_dir}")
+    print(f"target: {repo.target_dir} -> {resolved_target}")
+
+
+def list_skills(repo: SkillRepo) -> int:
+    """List every repo skill with its current install state.
+
+    Args:
+        repo: Resolved skill repository paths.
+    """
+
+    skills = discover_skills(repo)
+    if not skills:
+        print(f"No skills found in {repo.source_dir}")
+        return 0
+
+    width = max(len(name) for name in skills)
+    for name, source in skills.items():
+        status = install_status(source, repo.target_dir / name)
+        print(f"{name.ljust(width)}  {status}")
+    return 0
+
+
+def update_repo(repo: SkillRepo) -> int:
+    """Pull the latest skill repository changes from its configured remote.
+
+    Args:
+        repo: Resolved skill repository paths.
+    """
+
+    result = subprocess.run(
+        ["git", "-C", str(repo.root), "pull", "--ff-only"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if result.stdout:
+        print(result.stdout.rstrip())
+    return result.returncode
+
+
+def add_repo_skill(repo: SkillRepo, name: str, description: str | None, force: bool) -> int:
+    """Create a new skill directory in the repository catalog.
+
+    Args:
+        repo: Resolved skill repository paths.
+        name: New skill name in lowercase kebab-case.
+        description: Optional SKILL.md frontmatter description.
+        force: Whether to replace an existing empty skill folder.
+    """
+
+    if not is_valid_skill_name(name):
+        print(f"invalid skill name: {name}", file=sys.stderr)
+        return 1
+
+    path = repo.source_dir / name
+    if path.exists():
+        if not force:
+            print(f"exists: {path}", file=sys.stderr)
+            return 1
+        if any(path.iterdir()):
+            print(f"not empty: {path}", file=sys.stderr)
+            return 1
+        path.rmdir()
+
+    path.mkdir(parents=True)
+    skill_description = description or f"Use this skill for {name.replace('-', ' ')} workflows."
+    skill_md = "\n".join(
+        [
+            "---",
+            f"name: {name}",
+            f"description: {skill_description}",
+            "---",
+            "",
+            f"# {titleize_skill_name(name)}",
+            "",
+            "Add concise instructions for when and how agents should use this skill.",
+            "",
+        ]
+    )
+    (path / "SKILL.md").write_text(skill_md, encoding="utf-8")
+    print(f"added: {path}")
+    return 0
+
+
+def remove_repo_skills(repo: SkillRepo, names: list[str], force: bool) -> int:
+    """Remove skill directories from the repository catalog.
+
+    Args:
+        repo: Resolved skill repository paths.
+        names: Repo skill names to remove.
+        force: Whether to delete skill folders.
+    """
+
+    if not force:
+        print("refusing to remove repo skills without --force", file=sys.stderr)
+        return 1
+
+    skills = discover_skills(repo)
+    exit_code = 0
+    for name in names:
+        source = skills.get(name)
+        if source is None:
+            print(f"unknown: {name}", file=sys.stderr)
+            exit_code = 1
+            continue
+
+        target = repo.target_dir / name
+        if target.is_symlink() and target.resolve() == source.resolve():
+            target.unlink()
+            print(f"uninstalled: {name}")
+
+        shutil.rmtree(source)
+        print(f"removed: {name}")
+
+    return exit_code
+
+
+def install_skills(repo: SkillRepo, names: list[str], force: bool) -> int:
+    """Install selected repo skills as symlinks.
+
+    Args:
+        repo: Resolved skill repository paths.
+        names: Skill names to install.
+        force: Whether to replace existing non-matching targets.
+    """
+
+    skills = discover_skills(repo)
+    repo.target_dir.mkdir(parents=True, exist_ok=True)
+
+    exit_code = 0
+    for name in names:
+        source = skills.get(name)
+        if source is None:
+            print(f"unknown: {name}", file=sys.stderr)
+            exit_code = 1
+            continue
+
+        target = repo.target_dir / name
+        try:
+            install_symlink(source, target, force=force)
+            print(f"installed: {name} -> {source}")
+        except RuntimeError as error:
+            print(f"skipped: {name}: {error}", file=sys.stderr)
+            exit_code = 1
+
+    return exit_code
+
+
+def uninstall_skills(repo: SkillRepo, names: list[str], force: bool) -> int:
+    """Uninstall selected repo-managed skills.
+
+    Args:
+        repo: Resolved skill repository paths.
+        names: Skill names to uninstall.
+        force: Whether to remove non-symlink targets as well.
+    """
+
+    exit_code = 0
+    for name in names:
+        target = repo.target_dir / name
+        try:
+            remove_target(target, force=force)
+            print(f"uninstalled: {name}")
+        except RuntimeError as error:
+            print(f"skipped: {name}: {error}", file=sys.stderr)
+            exit_code = 1
+    return exit_code
+
+
+def sync_skills(repo: SkillRepo, names: list[str], force: bool) -> int:
+    """Sync repo-managed installed skills to exactly the provided names.
+
+    Args:
+        repo: Resolved skill repository paths.
+        names: Repo skill names that should be installed.
+        force: Whether to replace conflicting targets during install.
+    """
+
+    skills = discover_skills(repo)
+    requested = set(names)
+    unknown = sorted(requested - set(skills))
+    if unknown:
+        for name in unknown:
+            print(f"unknown: {name}", file=sys.stderr)
+        return 1
+
+    installed = discover_repo_managed_installs(repo)
+    to_remove = sorted(set(installed) - requested)
+    to_install = sorted(requested)
+
+    remove_code = uninstall_skills(repo, to_remove, force=False) if to_remove else 0
+    install_code = install_skills(repo, to_install, force=force) if to_install else 0
+    return 1 if remove_code or install_code else 0
+
+
+def discover_skills(repo: SkillRepo) -> dict[str, Path]:
+    """Discover installable skills in the repository.
+
+    Args:
+        repo: Resolved skill repository paths.
+    """
+
+    skills: dict[str, Path] = {}
+    for path in sorted(repo.source_dir.iterdir()):
+        if path.name.startswith(".") or not path.is_dir():
+            continue
+        if (path / "SKILL.md").is_file():
+            skills[path.name] = path.resolve()
+    return skills
+
+
+def discover_repo_managed_installs(repo: SkillRepo) -> dict[str, Path]:
+    """Find installed symlinks that point back into this repository.
+
+    Args:
+        repo: Resolved skill repository paths.
+    """
+
+    installed: dict[str, Path] = {}
+    if not repo.target_dir.exists():
+        return installed
+
+    root = repo.root.resolve()
+    for path in sorted(repo.target_dir.iterdir()):
+        if not path.is_symlink():
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if is_relative_to(resolved, root):
+            installed[path.name] = resolved
+    return installed
+
+
+def install_status(source: Path, target: Path) -> str:
+    """Describe how a repo skill is installed.
+
+    Args:
+        source: Source skill directory.
+        target: Target path in the personal skills directory.
+    """
+
+    if not target.exists() and not target.is_symlink():
+        return "not installed"
+    if target.is_symlink() and target.resolve() == source.resolve():
+        return "installed"
+    if target.is_symlink():
+        return f"conflict: symlink to {target.resolve()}"
+    return "conflict: existing directory or file"
+
+
+def install_symlink(source: Path, target: Path, force: bool) -> None:
+    """Create or update a skill symlink.
+
+    Args:
+        source: Source skill directory.
+        target: Target symlink path.
+        force: Whether to replace existing targets.
+
+    Raises:
+        RuntimeError: If a conflicting target exists and force is false.
+    """
+
+    if target.is_symlink() and target.resolve() == source.resolve():
+        return
+
+    if target.exists() or target.is_symlink():
+        if not force:
+            raise RuntimeError("target exists; rerun with --force to replace it")
+        remove_target(target, force=True)
+
+    target.symlink_to(source, target_is_directory=True)
+
+
+def remove_target(target: Path, force: bool) -> None:
+    """Remove an installed skill target.
+
+    Args:
+        target: Installed skill path to remove.
+        force: Whether to remove regular files or directories too.
+
+    Raises:
+        RuntimeError: If the target is missing or unsafe to remove.
+    """
+
+    if not target.exists() and not target.is_symlink():
+        raise RuntimeError("target is not installed")
+
+    if target.is_symlink() or target.is_file():
+        if target.is_file() and not force:
+            raise RuntimeError("target is a file; rerun with --force to remove it")
+        target.unlink()
+        return
+
+    if target.is_dir():
+        if not force:
+            raise RuntimeError("target is a directory; rerun with --force to remove it")
+        shutil.rmtree(target)
+        return
+
+    raise RuntimeError("unsupported target type")
+
+
+def is_relative_to(path: Path, parent: Path) -> bool:
+    """Return whether one path is inside another path.
+
+    Args:
+        path: Candidate child path.
+        parent: Candidate parent path.
+    """
+
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def is_valid_skill_name(name: str) -> bool:
+    """Return whether a skill name uses lowercase kebab-case.
+
+    Args:
+        name: Candidate skill name.
+    """
+
+    if not name or name.startswith("-") or name.endswith("-"):
+        return False
+    return all(character.islower() or character.isdigit() or character == "-" for character in name)
+
+
+def titleize_skill_name(name: str) -> str:
+    """Convert a kebab-case skill name into a Markdown title.
+
+    Args:
+        name: Skill name to convert.
+    """
+
+    return " ".join(part.capitalize() for part in name.split("-"))
+
+
+if __name__ == "__main__":
+    app()

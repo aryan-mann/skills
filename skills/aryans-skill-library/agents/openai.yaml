@@ -1,0 +1,4 @@
+interface:
+  display_name: "Aryan's Skill Library"
+  short_description: "Manage a repo-backed skills catalog"
+  default_prompt: "Use $aryans-skill-library to update my skills repo, list available skills, and install the ones I choose."
